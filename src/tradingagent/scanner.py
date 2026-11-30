@@ -519,7 +519,7 @@ class GoldFirstScanner:
 
             if len(m1) < 60:
                 return []
-            feat = compute_feature_frame(m1)
+            feat = detect_fvg_and_sweeps(m1)
             htf_bias = self.compute_htf_bias(h1)
             norm_spread_pts = prof.canonical_spread_points(q.spread_price)
             setup = evaluate_scalp_signal_at_index(
