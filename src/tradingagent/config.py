@@ -116,6 +116,40 @@ class AppSettings(BaseSettings):
     autopilot_enabled: bool = False
     autopilot_interval_seconds: int = 15
 
+    # Strategy Mode: SWING (multi-asset M5/H1) vs HFT_SCALP (XAUUSD M1 high-frequency)
+    strategy_mode: Literal["SWING", "HFT_SCALP"] = "SWING"
+
+    # Swing Playbook Toggles
+    swing_enable_orb: bool = True
+    swing_enable_vwap_pullback: bool = True
+    swing_enable_sweep_fvg: bool = True
+
+    # HFT_SCALP (XAUUSD-Only) Settings
+    scalp_scan_interval_seconds: int = 2
+    scalp_timeframe: str = "M1"
+    scalp_max_positions: int = 3
+    scalp_sl_atr_mult: float = 1.0
+    scalp_min_sl_dollars: float = 0.90
+    scalp_use_tp: bool = False
+    scalp_tp_r_mult: float = 0.0
+    scalp_be_trigger_r: float = 0.40
+    scalp_be_lock_r: float = 0.10
+    scalp_trail_start_r: float = 0.55
+    scalp_trail_atr_mult: float = 0.55
+    scalp_trail_step_dollars: float = 0.10
+    scalp_max_spread_to_sl_ratio: float = 0.22
+    scalp_straddle_offset_atr: float = 0.50
+    scalp_loss_streak_pause_count: int = 6
+    scalp_loss_streak_pause_minutes: int = 10
+    scalp_enable_straddle: bool = True
+    scalp_enable_micro_momentum: bool = True
+    scalp_enable_sweep: bool = True
+
+    # Multi-Agent Committee Thresholds
+    committee_min_quant_score: float = 74.0
+    committee_min_rvol: float = 0.80
+    committee_min_adx: float = 18.0
+
 
 def load_symbol_profiles(config_path: Path | None = None) -> dict[str, SymbolProfile]:
     path = config_path or (ROOT_DIR / "config" / "symbols.yaml")

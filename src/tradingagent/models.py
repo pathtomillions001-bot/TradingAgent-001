@@ -13,10 +13,16 @@ class Side(str, Enum):
     SHORT = "SHORT"
 
 
+StrategyMode = Literal["SWING", "HFT_SCALP"]
+
+
 class SetupType(str, Enum):
     LIQUIDITY_SWEEP_FVG = "LIQUIDITY_SWEEP_FVG"
     SESSION_ORB_BREAKOUT = "SESSION_ORB_BREAKOUT"
     VWAP_EMA_PULLBACK = "VWAP_EMA_PULLBACK"
+    STRADDLE_BREAKOUT = "STRADDLE_BREAKOUT"
+    MICRO_MOMENTUM = "MICRO_MOMENTUM"
+    SCALP_SWEEP = "SCALP_SWEEP"
 
 
 class AgentAction(str, Enum):
@@ -134,6 +140,8 @@ class CandidateSetup(BaseModel):
     regime: str = "TREND_EXPANSION"
     rvol: float = 1.0
     efficiency_ratio: float = 0.38
+    order_type: Literal["MARKET", "STRADDLE_STOP"] = "MARKET"
+    straddle_offset: float = 0.0
     notes: list[str] = Field(default_factory=list)
 
 

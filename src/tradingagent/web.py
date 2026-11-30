@@ -123,7 +123,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 except Exception as exc:
                     logger.warning("Autopilot background cycle warning: %s", exc)
 
-                interval = max(3, int(engine.settings.autopilot_interval_seconds))
+                is_scalp = engine.settings.strategy_mode == "HFT_SCALP"
+                interval = (
+                    max(1, int(engine.settings.scalp_scan_interval_seconds))
+                    if is_scalp
+                    else max(3, int(engine.settings.autopilot_interval_seconds))
+                )
                 app_inst.state.next_autopilot_at = datetime.now(timezone.utc).timestamp() + float(interval)
                 try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=float(interval))
@@ -471,6 +476,90 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "raw_quant_baseline": raw_quant.model_dump(mode="json"),
             "agent_committee_filtered": agent_filtered.model_dump(mode="json"),
         }
+
+    @app.get("/api/settings")
+    async def get_ea_settings() -> dict[str, Any]:
+        """Return all live EA & Multi-Agent Committee settings for the Mission Control HUD."""
+        s = engine.settings
+        return {
+            "strategy_mode": s.strategy_mode,
+            "llm_enabled": s.llm_enabled,
+            "llm_provider": s.llm_provider,
+            "ollama_quick_model": s.ollama_quick_model,
+            "autopilot_interval_seconds": s.autopilot_interval_seconds,
+            "risk_per_trade_pct": s.risk_per_trade_pct,
+            "max_min_lot_risk_pct": s.max_min_lot_risk_pct,
+            "gold_min_lot_max_risk_pct": s.gold_min_lot_max_risk_pct,
+            "max_daily_loss_pct": s.max_daily_loss_pct,
+            "max_total_drawdown_pct": s.max_total_drawdown_pct,
+            "max_open_positions": s.max_open_positions,
+            "gold_reserved_extra_slot": s.gold_reserved_extra_slot,
+            "max_gold_positions": s.max_gold_positions,
+            "max_net_usd_risk_pct": s.max_net_usd_risk_pct,
+            "min_risk_reward_ratio": s.min_risk_reward_ratio,
+            "cooldown_minutes_per_symbol": s.cooldown_minutes_per_symbol,
+            "loss_cooldown_minutes": s.loss_cooldown_minutes,
+            "be_trigger_r": s.be_trigger_r,
+            "be_lock_r": s.be_lock_r,
+            "chandelier_start_r": s.chandelier_start_r,
+            "chandelier_atr_mult": s.chandelier_atr_mult,
+            "swing_enable_orb": s.swing_enable_orb,
+            "swing_enable_vwap_pullback": s.swing_enable_vwap_pullback,
+            "swing_enable_sweep_fvg": s.swing_enable_sweep_fvg,
+            "scalp_scan_interval_seconds": s.scalp_scan_interval_seconds,
+            "scalp_timeframe": s.scalp_timeframe,
+            "scalp_max_positions": s.scalp_max_positions,
+            "scalp_sl_atr_mult": s.scalp_sl_atr_mult,
+            "scalp_min_sl_dollars": s.scalp_min_sl_dollars,
+            "scalp_use_tp": s.scalp_use_tp,
+            "scalp_tp_r_mult": s.scalp_tp_r_mult,
+            "scalp_be_trigger_r": s.scalp_be_trigger_r,
+            "scalp_be_lock_r": s.scalp_be_lock_r,
+            "scalp_trail_start_r": s.scalp_trail_start_r,
+            "scalp_trail_atr_mult": s.scalp_trail_atr_mult,
+            "scalp_trail_step_dollars": s.scalp_trail_step_dollars,
+            "scalp_max_spread_to_sl_ratio": s.scalp_max_spread_to_sl_ratio,
+            "scalp_straddle_offset_atr": s.scalp_straddle_offset_atr,
+            "scalp_loss_streak_pause_count": s.scalp_loss_streak_pause_count,
+            "scalp_loss_streak_pause_minutes": s.scalp_loss_streak_pause_minutes,
+            "scalp_enable_straddle": s.scalp_enable_straddle,
+            "scalp_enable_micro_momentum": s.scalp_enable_micro_momentum,
+            "scalp_enable_sweep": s.scalp_enable_sweep,
+            "committee_min_quant_score": s.committee_min_quant_score,
+            "committee_min_rvol": s.committee_min_rvol,
+            "committee_min_adx": s.committee_min_adx,
+        }
+
+    @app.post("/api/settings")
+    async def update_ea_settings(payload: dict[str, Any]) -> dict[str, Any]:
+        """Update EA & Agent settings live from the Mission Control HUD."""
+        updated: dict[str, Any] = {}
+        for key, val in payload.items():
+            if not hasattr(engine.settings, key):
+                continue
+            cur = getattr(engine.settings, key)
+            try:
+                if isinstance(cur, bool):
+                    coerced = bool(val) if isinstance(val, bool) else str(val).lower() in ("true", "1", "yes", "on")
+                elif isinstance(cur, int):
+                    coerced = int(val)
+                elif isinstance(cur, float):
+                    coerced = float(val)
+                else:
+                    coerced = str(val)
+                setattr(engine.settings, key, coerced)
+                updated[key] = coerced
+            except (TypeError, ValueError):
+                continue
+
+        if "strategy_mode" in updated:
+            engine.telemetry.emit(
+                "MODE",
+                "bull",
+                "XAUUSD",
+                f"Strategy mode switched to {engine.settings.strategy_mode}",
+            )
+        return {"status": "updated", "updated": updated, "settings": await get_ea_settings()}
 
     return app
 
