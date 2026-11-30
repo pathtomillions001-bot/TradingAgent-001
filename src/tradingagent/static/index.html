@@ -1727,7 +1727,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ strategy_mode: mode })
         });
-        await refreshDashboard();
+        await fetchStatus();
       } catch (e) { console.error(e); }
     }
 
@@ -1801,7 +1801,7 @@
         });
         if (res.ok) {
           document.getElementById('settingsStatusMsg').textContent = '✅ Saved & Applied!';
-          await refreshDashboard();
+          await fetchStatus();
           setTimeout(closeSettingsModal, 700);
         } else {
           document.getElementById('settingsStatusMsg').textContent = '❌ Save failed.';
