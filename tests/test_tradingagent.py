@@ -729,3 +729,28 @@ def test_three_stage_chandelier_trailing_and_regime_engine(tmp_path: Path) -> No
     broker._bars["XAUUSD"].loc[idx_last, "close"] = round(entry + 1.80 * init_r, 2)
     engine.risk.manage_open_positions_intraday(broker)
     assert broker.get_open_positions()[0].sl == trailed_sl
+
+
+def test_hft_scalp_mode_and_settings_api(tmp_path: Path) -> None:
+    settings = _make_test_settings(tmp_path)
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        r_get = client.get("/api/settings")
+        assert r_get.status_code == 200
+        data = r_get.json()
+        assert data["strategy_mode"] == "SWING"
+        assert "scalp_be_trigger_r" in data
+
+        r_post = client.post(
+            "/api/settings",
+            json={
+                "strategy_mode": "HFT_SCALP",
+                "scalp_use_tp": False,
+                "scalp_max_positions": 4,
+            },
+        )
+        assert r_post.status_code == 200
+        updated = r_post.json()["settings"]
+        assert updated["strategy_mode"] == "HFT_SCALP"
+        assert updated["scalp_use_tp"] is False
+        assert updated["scalp_max_positions"] == 4

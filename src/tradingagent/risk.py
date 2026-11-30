@@ -177,8 +177,10 @@ class DeterministicRiskFirewall:
 
         # 3. Position Count Caps (Base cap = max_open_positions for non-Gold; +1 VIP reserved 3rd slot for XAUUSD only)
         gold_open = sum(1 for p in open_positions if p.symbol == "XAUUSD")
+        is_scalp = self.settings.strategy_mode == "HFT_SCALP"
+        effective_max_gold = self.settings.scalp_max_positions if is_scalp else self.settings.max_gold_positions
         effective_max_open = (
-            self.settings.max_open_positions + (1 if self.settings.gold_reserved_extra_slot else 0)
+            max(self.settings.max_open_positions + (1 if self.settings.gold_reserved_extra_slot else 0), effective_max_gold)
             if setup.symbol == "XAUUSD"
             else self.settings.max_open_positions
         )
@@ -196,20 +198,23 @@ class DeterministicRiskFirewall:
         else:
             passed.append(f"Open positions {len(open_positions)}/{effective_max_open}")
 
-        if setup.symbol == "XAUUSD" and gold_open >= self.settings.max_gold_positions:
-            rejections.append(f"MAX_GOLD_POSITIONS: {gold_open} >= {self.settings.max_gold_positions}")
+        if setup.symbol == "XAUUSD" and gold_open >= effective_max_gold:
+            rejections.append(f"MAX_GOLD_POSITIONS: {gold_open} >= {effective_max_gold}")
 
-        # 4. Cooldown Check (standard cooldown + extended post-SL anti-whipsaw cooldown)
-        last_sl_ts = self._last_sl_at.get(setup.symbol)
-        last_ts = self._last_trade_at.get(setup.symbol)
-        if last_sl_ts is not None and (now - last_sl_ts) < timedelta(minutes=self.settings.loss_cooldown_minutes):
-            rem = self.settings.loss_cooldown_minutes - int((now - last_sl_ts).total_seconds() // 60)
-            rejections.append(f"POST_SL_COOLDOWN: {setup.symbol} anti-whipsaw lock ({rem}m remaining)")
-        elif last_ts is not None and (now - last_ts) < timedelta(minutes=self.settings.cooldown_minutes_per_symbol):
-            rem = self.settings.cooldown_minutes_per_symbol - int((now - last_ts).total_seconds() // 60)
-            rejections.append(f"SYMBOL_COOLDOWN: {setup.symbol} cooling down ({rem}m remaining)")
+        # 4. Cooldown Check (bypassed in HFT_SCALP for unlimited high-frequency entries)
+        if not is_scalp:
+            last_sl_ts = self._last_sl_at.get(setup.symbol)
+            last_ts = self._last_trade_at.get(setup.symbol)
+            if last_sl_ts is not None and (now - last_sl_ts) < timedelta(minutes=self.settings.loss_cooldown_minutes):
+                rem = self.settings.loss_cooldown_minutes - int((now - last_sl_ts).total_seconds() // 60)
+                rejections.append(f"POST_SL_COOLDOWN: {setup.symbol} anti-whipsaw lock ({rem}m remaining)")
+            elif last_ts is not None and (now - last_ts) < timedelta(minutes=self.settings.cooldown_minutes_per_symbol):
+                rem = self.settings.cooldown_minutes_per_symbol - int((now - last_ts).total_seconds() // 60)
+                rejections.append(f"SYMBOL_COOLDOWN: {setup.symbol} cooling down ({rem}m remaining)")
+            else:
+                passed.append("Cooldown clear")
         else:
-            passed.append("Cooldown clear")
+            passed.append("HFT_SCALP unlimited frequency")
 
         # 5. Live Spread & Broker Stops-Level Check (normalized to canonical profile points)
         fill_price = quote.ask if setup.side == Side.LONG else quote.bid
@@ -230,19 +235,23 @@ class DeterministicRiskFirewall:
             )
 
         spread_ratio = quote.spread_price / sl_dist if sl_dist > 0 else 1.0
-        if spread_ratio > prof.max_spread_to_sl_ratio:
+        max_spread_ratio = self.settings.scalp_max_spread_to_sl_ratio if is_scalp else prof.max_spread_to_sl_ratio
+        if spread_ratio > max_spread_ratio:
             rejections.append(
-                f"SPREAD_TO_SL_HIGH: Spread consumes {spread_ratio * 100:.1f}% of SL (max {prof.max_spread_to_sl_ratio * 100:.1f}%)"
+                f"SPREAD_TO_SL_HIGH: Spread consumes {spread_ratio * 100:.1f}% of SL (max {max_spread_ratio * 100:.1f}%)"
             )
 
-        # 6. Net R:R Check After Live Entry Fill
-        net_rr = tp_dist / sl_dist if sl_dist > 0 else 0.0
-        if net_rr < self.settings.min_risk_reward_ratio:
-            rejections.append(
-                f"NET_RR_TOO_LOW: Net R:R {net_rr:.2f} < minimum {self.settings.min_risk_reward_ratio:.2f}"
-            )
+        # 6. Net R:R Check After Live Entry Fill (bypassed when no-TP trailing mode is active in HFT_SCALP)
+        if is_scalp and setup.take_profit == 0.0:
+            passed.append("No-TP HFT_SCALP aggressive trailing")
         else:
-            passed.append(f"Net R:R {net_rr:.2f} >= {self.settings.min_risk_reward_ratio:.2f}")
+            net_rr = tp_dist / sl_dist if sl_dist > 0 else 0.0
+            if net_rr < self.settings.min_risk_reward_ratio:
+                rejections.append(
+                    f"NET_RR_TOO_LOW: Net R:R {net_rr:.2f} < minimum {self.settings.min_risk_reward_ratio:.2f}"
+                )
+            else:
+                passed.append(f"Net R:R {net_rr:.2f} >= {self.settings.min_risk_reward_ratio:.2f}")
 
         # 7. Exact Lot Sizing
         lots, actual_risk_usd = self.calculate_exact_lots(
@@ -347,13 +356,15 @@ class DeterministicRiskFirewall:
 
             # Live ATR & post-entry price extreme from M5 bars (survives app restarts seamlessly!)
             live_atr = abs(pos.tp - pos.entry_price) / 4.5 if pos.tp > 0 else q.spread_price * 8.0
+            is_scalp = self.settings.strategy_mode == "HFT_SCALP"
+            trail_tf = self.settings.scalp_timeframe if is_scalp else "M5"
             extreme_bar_price = q.bid if is_long else q.ask
             try:
-                m5 = broker.get_bars(pos.symbol, "M5", 48)
-                if len(m5) >= 16:
-                    live_atr = max(float(compute_atr(m5, 14).iloc[-1]), min_pt * 20.0)
-                    since_mask = m5["timestamp"] >= (pos.opened_at - timedelta(minutes=5))
-                    recent_slice = m5.loc[since_mask] if since_mask.any() else m5.tail(3)
+                tf_bars = broker.get_bars(pos.symbol, trail_tf, 48)
+                if len(tf_bars) >= 16:
+                    live_atr = max(float(compute_atr(tf_bars, 14).iloc[-1]), min_pt * 20.0)
+                    since_mask = tf_bars["timestamp"] >= (pos.opened_at - timedelta(minutes=1 if is_scalp else 5))
+                    recent_slice = tf_bars.loc[since_mask] if since_mask.any() else tf_bars.tail(3)
                     extreme_bar_price = (
                         float(recent_slice["high"].max()) if is_long else float(recent_slice["low"].min())
                     )
@@ -390,21 +401,29 @@ class DeterministicRiskFirewall:
             live_r = favorable_now / initial_r_dist
             peak_r = favorable_peak / initial_r_dist
             broker_min_gap = max(q.stops_level_points * q.point * 1.25, q.spread_price * 1.6)
-            min_ratchet_step = max(0.14 * live_atr, q.spread_price * 1.2)
+            min_ratchet_step = (
+                max(self.settings.scalp_trail_step_dollars, q.spread_price * 0.5)
+                if is_scalp
+                else max(0.14 * live_atr, q.spread_price * 1.2)
+            )
+            trail_start_r = self.settings.scalp_trail_start_r if is_scalp else self.settings.chandelier_start_r
+            trail_atr_mult = self.settings.scalp_trail_atr_mult if is_scalp else self.settings.chandelier_atr_mult
+            be_trigger_r = self.settings.scalp_be_trigger_r if is_scalp else self.settings.be_trigger_r
+            be_lock_r = self.settings.scalp_be_lock_r if is_scalp else self.settings.be_lock_r
 
-            # Stage 3: Chandelier ATR Volatility Ratchet Trail (+1.55R+)
-            if max(live_r, peak_r) >= self.settings.chandelier_start_r:
+            # Stage 3: Chandelier / Aggressive Scalp ATR Ratchet Trail
+            if max(live_r, peak_r) >= trail_start_r:
                 if is_long:
                     raw_trail = max(
-                        pos.entry_price + 0.55 * initial_r_dist,
-                        peak_price - self.settings.chandelier_atr_mult * live_atr,
+                        pos.entry_price + be_lock_r * initial_r_dist,
+                        peak_price - trail_atr_mult * live_atr,
                     )
                     safe_trail = round(min(raw_trail, q.bid - broker_min_gap), 5)
                     improves = safe_trail > (pos.sl + min_ratchet_step)
                 else:
                     raw_trail = min(
-                        pos.entry_price - 0.55 * initial_r_dist,
-                        peak_price + self.settings.chandelier_atr_mult * live_atr,
+                        pos.entry_price - be_lock_r * initial_r_dist,
+                        peak_price + trail_atr_mult * live_atr,
                     )
                     safe_trail = round(max(raw_trail, q.ask + broker_min_gap), 5)
                     improves = (pos.sl <= 0) or (safe_trail < (pos.sl - min_ratchet_step))
@@ -415,13 +434,13 @@ class DeterministicRiskFirewall:
                     pos.trail_stage = 2
                     locked_r = abs(safe_trail - pos.entry_price) / initial_r_dist
                     actions.append(
-                        f"Ticket #{pos.ticket} ({pos.symbol}): Chandelier ATR Trail ratcheted SL -> {safe_trail} (+{locked_r:.2f}R locked)"
+                        f"Ticket #{pos.ticket} ({pos.symbol}): {'Scalp' if is_scalp else 'Chandelier'} ATR Trail ratcheted SL -> {safe_trail} (+{locked_r:.2f}R locked)"
                     )
                 continue
 
-            # Stage 2: Profit-Plus Break-Even Shield (+1.15R -> locks +0.20R above spread)
-            if live_r >= self.settings.be_trigger_r and not already_be:
-                lock_offset = max(self.settings.be_lock_r * initial_r_dist, q.spread_price * 1.5)
+            # Stage 2: Profit-Plus Break-Even Shield
+            if live_r >= be_trigger_r and not already_be:
+                lock_offset = max(be_lock_r * initial_r_dist, q.spread_price * 1.5)
                 if is_long:
                     new_sl = round(min(pos.entry_price + lock_offset, q.bid - broker_min_gap), 5)
                     valid_be = new_sl > pos.entry_price

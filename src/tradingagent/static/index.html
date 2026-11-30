@@ -807,9 +807,14 @@
           <span style="color:var(--muted);">NEXT SCAN</span>
           <b id="nextScanCountdown" style="color:var(--accent);">--s</b>
         </div>
+        <select id="strategyModeSelect" onchange="switchStrategyMode(this.value)" title="Switch between Multi-Asset Swing and Gold-Only HFT Scalping">
+          <option value="SWING">📈 SWING (M5/H1)</option>
+          <option value="HFT_SCALP">⚡ HFT SCALP (XAUUSD M1)</option>
+        </select>
         <button id="autopilotBtn" onclick="toggleAutopilot()">🤖 Autopilot: OFF</button>
         <button class="btn-primary" onclick="runScanCycle(true)">⚡ Scan &amp; Execute</button>
         <button onclick="runScanCycle(false)">🔍 Dry Scan</button>
+        <button onclick="openSettingsModal()">⚙️ Settings</button>
         <button class="btn-kill" id="killBtn" onclick="toggleKillSwitch()">🛑 Kill Switch</button>
         <select id="themeSelect" onchange="setTheme(this.value)" title="HUD Visual Theme">
           <option value="cyber-gold">✨ Cyber Gold HUD</option>
@@ -1694,6 +1699,117 @@
     fetchCandles(selectedSymbol);
     setInterval(fetchStatus, 2500);
     setInterval(() => fetchCandles(selectedSymbol), 6000);
+  </script>
+  <!-- EA & AGENT SETTINGS MODAL -->
+  <div id="settingsModal" style="display:none; position:fixed; inset:0; background:rgba(3,7,18,0.82); backdrop-filter:blur(8px); z-index:9999; align-items:center; justify-content:center; padding:18px;">
+    <div style="background:var(--panel); border:1px solid var(--border-strong); border-radius:14px; max-width:920px; width:100%; max-height:88vh; overflow:auto; padding:20px; box-shadow:0 24px 60px rgba(0,0,0,0.6);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; border-bottom:1px solid var(--border); padding-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:1.05rem;">⚙️ EA &amp; Multi-Agent Live Settings</h3>
+          <div style="font-size:0.75rem; color:var(--muted);">Configure Strategy Mode, HFT XAUUSD Scalping, Swing Playbooks, Trailing Stops, Risk &amp; Agent Gates live.</div>
+        </div>
+        <button onclick="closeSettingsModal()">✕ Close</button>
+      </div>
+      <div id="settingsFormGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px;"></div>
+      <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px; border-top:1px solid var(--border); padding-top:12px;">
+        <span id="settingsStatusMsg" style="font-size:0.78rem; color:var(--bull); align-self:center;"></span>
+        <button onclick="closeSettingsModal()">Cancel</button>
+        <button class="btn-primary" onclick="saveSettings()">💾 Save &amp; Apply Live</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function switchStrategyMode(mode) {
+      try {
+        await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ strategy_mode: mode })
+        });
+        await refreshDashboard();
+      } catch (e) { console.error(e); }
+    }
+
+    let _cachedSettings = {};
+    async function openSettingsModal() {
+      const modal = document.getElementById('settingsModal');
+      modal.style.display = 'flex';
+      document.getElementById('settingsStatusMsg').textContent = 'Loading...';
+      try {
+        const res = await fetch('/api/settings');
+        _cachedSettings = await res.json();
+        const grid = document.getElementById('settingsFormGrid');
+        grid.innerHTML = '';
+        Object.entries(_cachedSettings).forEach(([k, v]) => {
+          const wrap = document.createElement('label');
+          wrap.style.cssText = 'display:flex; flex-direction:column; gap:4px; font-size:0.74rem; color:var(--muted); background:rgba(15,23,42,0.55); padding:8px 10px; border-radius:8px; border:1px solid var(--border);';
+          const title = document.createElement('span');
+          title.textContent = k;
+          title.style.cssText = 'font-family:var(--mono); color:var(--text); font-weight:600;';
+          wrap.appendChild(title);
+          let input;
+          if (typeof v === 'boolean') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = v;
+            input.style.width = '18px';
+            input.style.height = '18px';
+          } else if (k === 'strategy_mode') {
+            input = document.createElement('select');
+            ['SWING', 'HFT_SCALP'].forEach(optVal => {
+              const o = document.createElement('option');
+              o.value = optVal; o.textContent = optVal;
+              if (v === optVal) o.selected = true;
+              input.appendChild(o);
+            });
+          } else {
+            input = document.createElement('input');
+            input.type = typeof v === 'number' ? 'number' : 'text';
+            if (typeof v === 'number') input.step = 'any';
+            input.value = v;
+            input.style.cssText = 'background:rgba(2,6,23,0.7); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px; font-family:var(--mono); font-size:0.78rem;';
+          }
+          input.dataset.settingKey = k;
+          wrap.appendChild(input);
+          grid.appendChild(wrap);
+        });
+        document.getElementById('settingsStatusMsg').textContent = '';
+      } catch (e) {
+        document.getElementById('settingsStatusMsg').textContent = 'Failed to load settings.';
+      }
+    }
+
+    function closeSettingsModal() {
+      document.getElementById('settingsModal').style.display = 'none';
+    }
+
+    async function saveSettings() {
+      const payload = {};
+      document.querySelectorAll('#settingsFormGrid [data-setting-key]').forEach(el => {
+        const k = el.dataset.settingKey;
+        if (el.type === 'checkbox') payload[k] = el.checked;
+        else if (el.type === 'number') payload[k] = parseFloat(el.value);
+        else payload[k] = el.value;
+      });
+      document.getElementById('settingsStatusMsg').textContent = 'Saving...';
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (res.ok) {
+          document.getElementById('settingsStatusMsg').textContent = '✅ Saved & Applied!';
+          await refreshDashboard();
+          setTimeout(closeSettingsModal, 700);
+        } else {
+          document.getElementById('settingsStatusMsg').textContent = '❌ Save failed.';
+        }
+      } catch (e) {
+        document.getElementById('settingsStatusMsg').textContent = '❌ Error saving.';
+      }
+    }
   </script>
 </body>
 </html>

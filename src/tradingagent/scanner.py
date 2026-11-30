@@ -290,6 +290,150 @@ def evaluate_regime_signal_at_index(
     )
 
 
+def evaluate_scalp_signal_at_index(
+    profile: SymbolProfile,
+    feat: pd.DataFrame,
+    idx: int,
+    htf_bias: Literal["BULLISH", "BEARISH", "NEUTRAL"],
+    live_spread_points: float,
+    settings: AppSettings,
+    eval_ts: datetime | None = None,
+) -> CandidateSetup | None:
+    """
+    High-Frequency XAUUSD M1 Scalping Engine:
+      1) STRADDLE_BREAKOUT: Volatility-expansion straddle breakout (BUY_STOP / SELL_STOP).
+      2) MICRO_MOMENTUM: EMA-9/21 + RSI micro-pullback continuation.
+      3) SCALP_SWEEP: M1 liquidity sweep + snapback.
+    Mandatory SL, no fixed TP when scalp_use_tp=False (managed by aggressive micro-trailing).
+    """
+    if idx < 50 or idx >= len(feat):
+        return None
+
+    row = feat.iloc[idx]
+    ts = eval_ts or row.name
+    if isinstance(ts, pd.Timestamp):
+        ts = ts.to_pydatetime()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+
+    close = float(row["close"])
+    atr = float(row["atr"])
+    adx = float(row["adx"])
+    rsi = float(row["rsi"])
+    ema9 = float(row["ema9"])
+    ema21 = float(row["ema21"])
+    vwap = float(row["vwap"])
+    atr_ratio = float(row.get("atr_ratio", 1.0))
+    rvol = float(row.get("rvol", 1.0))
+    er = float(row.get("efficiency_ratio", 0.35))
+    body_ratio = float(row.get("body_ratio", 0.4))
+    fresh_sweep_low = bool(row.get("fresh_sweep_low", False))
+    fresh_sweep_high = bool(row.get("fresh_sweep_high", False))
+
+    if any(np.isnan(x) for x in (close, atr, adx, rsi, ema9, ema21)) or atr <= 0:
+        return None
+
+    spread_price = live_spread_points * profile.point
+    sl_dist = max(settings.scalp_min_sl_dollars, atr * settings.scalp_sl_atr_mult)
+    spread_to_sl = spread_price / sl_dist if sl_dist > 0 else 1.0
+    if spread_to_sl > settings.scalp_max_spread_to_sl_ratio:
+        return None
+
+    side: Side | None = None
+    setup_type: SetupType | None = None
+    order_type: Literal["MARKET", "STRADDLE_STOP"] = "MARKET"
+    straddle_offset = 0.0
+    quant_score = 0.0
+    notes: list[str] = []
+
+    # 1) SCALP_SWEEP: M1 liquidity sweep + snapback
+    if settings.scalp_enable_sweep and (fresh_sweep_low or fresh_sweep_high) and body_ratio >= 0.32:
+        if fresh_sweep_low and close > ema21 - 0.5 * atr:
+            side = Side.LONG
+            setup_type = SetupType.SCALP_SWEEP
+            quant_score = 80.0 + min(15.0, rvol * 5.0)
+            notes.append("M1 liquidity sweep low + snapback")
+        elif fresh_sweep_high and close < ema21 + 0.5 * atr:
+            side = Side.SHORT
+            setup_type = SetupType.SCALP_SWEEP
+            quant_score = 80.0 + min(15.0, rvol * 5.0)
+            notes.append("M1 liquidity sweep high + snapback")
+
+    # 2) STRADDLE_BREAKOUT: M1 volatility expansion straddle
+    if side is None and settings.scalp_enable_straddle and atr_ratio >= 1.25 and rvol >= 0.95:
+        straddle_offset = round(max(0.45, atr * settings.scalp_straddle_offset_atr), 2)
+        if ema9 >= ema21 or htf_bias == "BULLISH":
+            side = Side.LONG
+        else:
+            side = Side.SHORT
+        setup_type = SetupType.STRADDLE_BREAKOUT
+        order_type = "STRADDLE_STOP"
+        quant_score = 78.0 + min(16.0, (atr_ratio - 1.0) * 18.0)
+        notes.append(f"M1 volatility straddle (ATR_ratio={atr_ratio:.2f}, offset=${straddle_offset:.2f})")
+
+    # 3) MICRO_MOMENTUM: EMA-9/21 + RSI micro-pullback continuation
+    if side is None and settings.scalp_enable_micro_momentum and body_ratio >= 0.35:
+        near_ema9 = abs(close - ema9) <= 0.85 * atr
+        if ema9 > ema21 and 48.0 <= rsi <= 72.0 and near_ema9:
+            side = Side.LONG
+            setup_type = SetupType.MICRO_MOMENTUM
+            quant_score = 76.0 + min(15.0, (adx - 15.0) * 0.5)
+            notes.append(f"M1 micro-momentum LONG (EMA9>EMA21, RSI={rsi:.1f})")
+        elif ema9 < ema21 and 28.0 <= rsi <= 52.0 and near_ema9:
+            side = Side.SHORT
+            setup_type = SetupType.MICRO_MOMENTUM
+            quant_score = 76.0 + min(15.0, (adx - 15.0) * 0.5)
+            notes.append(f"M1 micro-momentum SHORT (EMA9<EMA21, RSI={rsi:.1f})")
+
+    if side is None or setup_type is None:
+        return None
+
+    if order_type == "STRADDLE_STOP":
+        entry_price = round(close + straddle_offset if side == Side.LONG else close - straddle_offset, 2)
+    else:
+        entry_price = round(close, 2)
+
+    stop_loss = round(entry_price - sl_dist if side == Side.LONG else entry_price + sl_dist, 2)
+    if settings.scalp_use_tp and settings.scalp_tp_r_mult > 0:
+        tp_dist = sl_dist * settings.scalp_tp_r_mult
+        take_profit = round(entry_price + tp_dist if side == Side.LONG else entry_price - tp_dist, 2)
+        rr_ratio = round(settings.scalp_tp_r_mult, 2)
+    else:
+        take_profit = 0.0
+        rr_ratio = 0.0
+
+    vwap_dist_atr = abs(close - vwap) / atr if not np.isnan(vwap) and atr > 0 else 0.0
+
+    return CandidateSetup(
+        setup_id=f"{profile.canonical}-SCALP-{int(ts.timestamp())}",
+        timestamp=ts,
+        symbol=profile.canonical,
+        tier=profile.tier,
+        side=side,
+        setup_type=setup_type,
+        timeframe=settings.scalp_timeframe,
+        htf_bias=htf_bias,
+        entry_price=entry_price,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        atr=round(atr, 5),
+        adx=round(adx, 2),
+        rsi=round(rsi, 2),
+        vwap_distance_atr=round(vwap_dist_atr, 2),
+        spread_points=round(live_spread_points, 2),
+        spread_to_sl_ratio=round(spread_to_sl, 4),
+        rr_ratio=rr_ratio,
+        quant_score=round(min(99.0, quant_score), 2),
+        session_label="HFT_SCALP_M1",
+        regime=setup_type.value,
+        rvol=round(rvol, 2),
+        efficiency_ratio=round(er, 3),
+        order_type=order_type,
+        straddle_offset=straddle_offset,
+        notes=notes,
+    )
+
+
 class GoldFirstScanner:
     """
     Continuous deterministic setup detector (<5ms per symbol, ZERO LLM calls).
@@ -360,6 +504,34 @@ class GoldFirstScanner:
         candidates: list[CandidateSetup] = []
         gold_open_count = sum(1 for p in open_positions if p.symbol == "XAUUSD")
         open_symbols = {p.symbol for p in open_positions}
+
+        if self.settings.strategy_mode == "HFT_SCALP":
+            prof = self.profiles.get("XAUUSD")
+            if prof is None or gold_open_count >= self.settings.scalp_max_positions:
+                return []
+            try:
+                q = broker.get_quote("XAUUSD")
+                m1 = broker.get_bars("XAUUSD", self.settings.scalp_timeframe, 160)
+                h1 = broker.get_bars("XAUUSD", "H1", 60)
+            except Exception as exc:
+                logger.warning("Skipping XAUUSD during HFT_SCALP scan: %s", exc)
+                return []
+
+            if len(m1) < 60:
+                return []
+            feat = compute_feature_frame(m1)
+            htf_bias = self.compute_htf_bias(h1)
+            norm_spread_pts = prof.canonical_spread_points(q.spread_price)
+            setup = evaluate_scalp_signal_at_index(
+                profile=prof,
+                feat=feat,
+                idx=len(feat) - 2,
+                htf_bias=htf_bias,
+                live_spread_points=norm_spread_pts,
+                settings=self.settings,
+                eval_ts=now_utc,
+            )
+            return [setup] if setup is not None else []
 
         for prof in self.ordered_symbols():
             if prof.canonical in open_symbols:
